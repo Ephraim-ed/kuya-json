@@ -9,7 +9,7 @@ import {
   type ReactNode,
 } from "react";
 import dynamic from "next/dynamic";
-import { Undo2, Redo2, X, Menu, CircleHelp } from "lucide-react";
+import { Undo2, Redo2, X, Menu, CircleHelp, Share2 } from "lucide-react";
 import GlobalSearchModal from "@/components/GlobalSearchModal";
 import InstallButton from "@/components/InstallButton";
 import KuyaLogo from "@/components/KuyaLogo";
@@ -19,6 +19,7 @@ import SidebarPanel from "@/components/SidebarPanel";
 import Preferences from "@/components/Preferences";
 import SecondaryEditor from "@/components/SecondaryEditor";
 import EditorDropZones from "@/components/EditorDropZones";
+import ShareDialog from "@/components/ShareDialog";
 import Split from "@/components/Split";
 import Tooltip from "@/components/Tooltip";
 import QueryModal from "@/components/QueryModal";
@@ -29,7 +30,7 @@ import { ConfirmProvider } from "@/components/ConfirmDialog";
 import { ZenContext } from "@/components/zen";
 import Tour from "@/components/Tour";
 import ProTip from "@/components/ProTip";
-import { Button, ToastProvider } from "@/components/ui";
+import { Button, ToastProvider, useToast } from "@/components/ui";
 import type { JsonEditorHandle } from "@/components/JsonEditor";
 import { TOOLS } from "@/components/tools/registry";
 import type { ToolId } from "@/components/tools/types";
@@ -40,12 +41,19 @@ import { locateAll } from "@/lib/json/locate";
 import { validate } from "@/lib/json/validate";
 import { JSONPath } from "jsonpath-plus";
 import {
+  applySharedWorkspace,
+  decodeWorkspaceHash,
+  hasShareHash,
+  type ShareableWorkspace,
+} from "@/lib/share";
+import {
   loadState,
   saveState,
   uuid,
   type Workspace,
   type Folder,
   type Group,
+  type PersistState,
 } from "@/lib/persist";
 
 const ToolHost = dynamic(() => import("@/components/ToolHost"), { ssr: false });
@@ -83,6 +91,15 @@ function useIsDesktop() {
 }
 
 export default function Page() {
+  return (
+    <ToastProvider>
+      <Workbench />
+    </ToastProvider>
+  );
+}
+
+function Workbench() {
+  const toast = useToast();
   const history = useHistory("");
   const historyB = useHistory("");
   // Editor groups (panes): each has its own open editors + active one.
@@ -96,9 +113,22 @@ export default function Page() {
   const [queryOpen, setQueryOpen] = useState(false);
   const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
   const [onboardOpen, setOnboardOpen] = useState(false);
+  const [shareTarget, setShareTarget] = useState<ShareableWorkspace | null>(null);
   const [treeCollapsed, setTreeCollapsed] = useState(false);
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [folders, setFolders] = useState<Folder[]>([]);
+  const workspacesRef = useRef(workspaces);
+  workspacesRef.current = workspaces;
+  const foldersRef = useRef(folders);
+  foldersRef.current = folders;
+  const groupsRef = useRef(groups);
+  groupsRef.current = groups;
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const leftValueRef = useRef(history.value);
+  leftValueRef.current = history.value;
+  const rightValueRef = useRef(historyB.value);
+  rightValueRef.current = historyB.value;
   const inputEditor = useRef<JsonEditorHandle | null>(null);
   const rightEditor = useRef<JsonEditorHandle | null>(null);
   const { prefs, setPref } = usePreferences();
@@ -207,18 +237,25 @@ export default function Page() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  // Show onboarding on first visit.
+  // Show onboarding on first visit (unless opening a shared workspace link).
   useEffect(() => {
-    if (!localStorage.getItem("kuya-json:onboarded")) setOnboardOpen(true);
+    if (
+      !localStorage.getItem("kuya-json:onboarded") &&
+      !hasShareHash(window.location.hash)
+    ) {
+      setOnboardOpen(true);
+    }
   }, []);
   const closeOnboarding = useCallback(() => {
     setOnboardOpen(false);
     localStorage.setItem("kuya-json:onboarded", "1");
   }, []);
 
-  // Restore workspaces (or migrate the old single-doc localStorage) on load.
+  // Restore workspaces (or migrate the old single-doc localStorage) on load,
+  // and import any shared workspace in the URL `#w=...` fragment.
   const loaded = useRef(false);
   useEffect(() => {
+    let cancelled = false;
     (async () => {
       let state = await loadState();
       if (!state || state.workspaces.length === 0) {
@@ -237,6 +274,36 @@ export default function Page() {
           activeTool: tool,
         };
       }
+
+      const decoded = await decodeWorkspaceHash(window.location.hash);
+      if (cancelled) return;
+
+      let shareNotice: { message: string; kind: "ok" | "error" } | null = null;
+      if (decoded.kind === "ok") {
+        const applied = applySharedWorkspace(state, decoded.workspace, uuid);
+        state = applied.state;
+        await saveState(state);
+        if (cancelled) return;
+        window.history.replaceState(
+          null,
+          "",
+          window.location.pathname + window.location.search,
+        );
+        shareNotice = {
+          message: applied.deduplicated
+            ? `Opened "${applied.workspaceName}"`
+            : `Opened shared workspace "${applied.workspaceName}"`,
+          kind: "ok",
+        };
+      } else if (decoded.kind === "error") {
+        window.history.replaceState(
+          null,
+          "",
+          window.location.pathname + window.location.search,
+        );
+        shareNotice = { message: decoded.message, kind: "error" };
+      }
+
       setWorkspaces(state.workspaces);
       setFolders(state.folders ?? []);
       // Migrate older saves (no groups) into a single group with all docs open.
@@ -249,9 +316,91 @@ export default function Page() {
         setActive(state.activeTool as ToolId);
       }
       loaded.current = true;
+      if (shareNotice) {
+        toast(shareNotice.message, {
+          kind: shareNotice.kind,
+          duration: shareNotice.kind === "error" ? 5000 : 3000,
+        });
+      }
     })();
+    return () => {
+      cancelled = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Import a `#w=...` shared workspace if the URL hash changes while already open.
+  useEffect(() => {
+    let activeAsync = true;
+    let seq = 0;
+
+    async function onHashChange() {
+      if (!loaded.current || !hasShareHash(window.location.hash)) return;
+      const mySeq = ++seq;
+      const decoded = await decodeWorkspaceHash(window.location.hash);
+      if (!activeAsync || mySeq !== seq) return;
+
+      if (decoded.kind === "none") return;
+      if (decoded.kind === "error") {
+        window.history.replaceState(
+          null,
+          "",
+          window.location.pathname + window.location.search,
+        );
+        toast(decoded.message, { kind: "error", duration: 5000 });
+        return;
+      }
+
+      const currentGroups = groupsRef.current;
+      const leftId = currentGroups[0]?.activeId ?? "";
+      const rightId = currentGroups[1]?.activeId ?? "";
+      const syncedWorkspaces = workspacesRef.current.map((w) => {
+        if (w.id === leftId) return { ...w, content: leftValueRef.current };
+        if (w.id === rightId) return { ...w, content: rightValueRef.current };
+        return w;
+      });
+
+      const currentState: PersistState = {
+        workspaces: syncedWorkspaces,
+        activeId: leftId,
+        activeTool: activeRef.current,
+        folders: foldersRef.current,
+        groups: currentGroups,
+        focused: focusedRef.current,
+      };
+
+      const applied = applySharedWorkspace(currentState, decoded.workspace, uuid);
+      setWorkspaces(applied.state.workspaces);
+      if (applied.state.groups) setGroups(applied.state.groups);
+      setFocused(applied.state.focused ?? 0);
+      if (
+        applied.state.activeTool !== activeRef.current &&
+        TOOLS.some((t) => t.id === applied.state.activeTool)
+      ) {
+        setActive(applied.state.activeTool as ToolId);
+      }
+      await saveState(applied.state);
+      if (!activeAsync || mySeq !== seq) return;
+
+      window.history.replaceState(
+        null,
+        "",
+        window.location.pathname + window.location.search,
+      );
+      toast(
+        applied.deduplicated
+          ? `Opened "${applied.workspaceName}"`
+          : `Opened shared workspace "${applied.workspaceName}"`,
+        { kind: "ok", duration: 3000 },
+      );
+    }
+
+    window.addEventListener("hashchange", onHashChange);
+    return () => {
+      activeAsync = false;
+      window.removeEventListener("hashchange", onHashChange);
+    };
+  }, [toast]);
 
   // Load each group's active workspace content into its editor history.
   useEffect(() => {
@@ -597,6 +746,28 @@ export default function Page() {
     setFolders((fs) => fs.map((f) => (f.id === id ? { ...f, color } : f)));
   }, []);
 
+  const openShare = useCallback((id?: string) => {
+    const currentGroups = groupsRef.current;
+    const targetId =
+      id ??
+      currentGroups[focusedRef.current]?.activeId ??
+      currentGroups[0]?.activeId ??
+      workspacesRef.current[0]?.id;
+    const ws = workspacesRef.current.find((w) => w.id === targetId);
+    if (!ws) return;
+    const leftId = currentGroups[0]?.activeId;
+    const rightId = currentGroups[1]?.activeId;
+    const content =
+      focusedRef.current === 1 && ws.id === rightId
+        ? rightValueRef.current
+        : ws.id === leftId
+          ? leftValueRef.current
+          : ws.id === rightId
+            ? rightValueRef.current
+            : ws.content;
+    setShareTarget({ name: ws.name, content });
+  }, []);
+
   // The open editors of each group, in tab order.
   const groupWorkspaces = (g: number): Workspace[] => {
     const grp = groups[g];
@@ -718,7 +889,6 @@ export default function Page() {
 
   return (
     <ZenContext.Provider value={prefs.zenMode}>
-    <ToastProvider>
       <ConfirmProvider>
       <ConsoleProvider>
       <DocumentActionsProvider
@@ -752,6 +922,7 @@ export default function Page() {
           onRedo={redo}
           canUndo={undoState.canUndo}
           canRedo={undoState.canRedo}
+          onShare={() => openShare()}
           onOpenHelp={() => setOnboardOpen(true)}
           preferences={
             <Preferences
@@ -759,6 +930,7 @@ export default function Page() {
               setPref={setPref}
               align={prefs.zenMode ? "left" : "right"}
               bare={prefs.zenMode}
+              onShare={() => openShare()}
             />
           }
           zenMode={prefs.zenMode}
@@ -813,6 +985,7 @@ export default function Page() {
                       onSetFolderColor={setFolderColor}
                       onOpenSide={(id) => openInGroup(id, 1)}
                       openSides={openSides}
+                      onShareWorkspace={(id) => openShare(id)}
                       input={history.value}
                       selectedPath={selectedPath}
                       onSelectPath={onSelectPath}
@@ -867,13 +1040,13 @@ export default function Page() {
         }}
       />
 
+      <ShareDialog workspace={shareTarget} onClose={() => setShareTarget(null)} />
       <Tour open={onboardOpen} onClose={closeOnboarding} />
       <ProTip />
       </SidebarToggleProvider>
       </DocumentActionsProvider>
       </ConsoleProvider>
       </ConfirmProvider>
-    </ToastProvider>
     </ZenContext.Provider>
   );
 }
@@ -887,6 +1060,7 @@ function Header({
   onRedo,
   canUndo,
   canRedo,
+  onShare,
   onOpenHelp,
   preferences,
   zenMode,
@@ -899,6 +1073,7 @@ function Header({
   onRedo: () => void;
   canUndo: boolean;
   canRedo: boolean;
+  onShare: () => void;
   onOpenHelp: () => void;
   preferences: ReactNode;
   zenMode: boolean;
@@ -935,6 +1110,14 @@ function Header({
           </button>
           <button onClick={onRedo} disabled={!canRedo} aria-label="Redo" className={iconBtn}>
             <Redo2 size={15} />
+          </button>
+          <button
+            onClick={onShare}
+            aria-label="Share workspace"
+            title="Share workspace"
+            className={iconBtn}
+          >
+            <Share2 size={15} />
           </button>
           <button onClick={onOpenHelp} aria-label="Help" className={iconBtn}>
             <CircleHelp size={15} aria-hidden="true" />
@@ -1010,6 +1193,14 @@ function Header({
         </Button>
         <Button onClick={onRedo} disabled={!canRedo} title="Redo (Ctrl/Cmd+Shift+Z)">
           <Redo2 size={15} />
+        </Button>
+        <Button
+          onClick={onShare}
+          title="Share active workspace"
+          aria-label="Share workspace"
+        >
+          <Share2 size={15} />
+          <span className="hidden lg:inline">Share</span>
         </Button>
         <InstallButton />
         <Button onClick={onOpenHelp} title="Help / intro">

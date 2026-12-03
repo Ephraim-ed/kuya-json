@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown, ChevronRight, Pin, PinOff, X, Trash2, Braces, Folder as FolderIcon, Layers, Columns2, PanelLeft, PanelRight, Search } from "lucide-react";
+import { ChevronDown, ChevronRight, Pin, PinOff, X, Trash2, Braces, Folder as FolderIcon, Layers, Columns2, PanelLeft, PanelRight, Search, Share2 } from "lucide-react";
 import type { Workspace, Folder } from "@/lib/persist";
 import { useConfirm } from "./ConfirmDialog";
 import { FOLDER_COLORS, DEFAULT_FOLDER_COLOR } from "@/lib/folderColors";
@@ -32,6 +32,8 @@ interface Props {
   editorTabs?: boolean;
   /** Rearrange a tab relative to a target (drag to reorder). */
   onReorder?: (dragId: string, targetId: string, before: boolean) => void;
+  /** Open the share dialog for a workspace. */
+  onShare?: (id: string) => void;
 }
 
 export default function WorkspaceTabs({
@@ -54,6 +56,7 @@ export default function WorkspaceTabs({
   openSides,
   editorTabs,
   onReorder,
+  onShare,
 }: Props) {
   const confirm = useConfirm();
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -304,6 +307,19 @@ export default function WorkspaceTabs({
               }`}
             >
               <Columns2 size={11} />
+            </button>
+          )}
+          {onShare && (
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                onShare(w.id);
+              }}
+              title="Share workspace"
+              aria-label="Share workspace"
+              className="flex h-4 w-4 items-center justify-center rounded-full text-gray-500 opacity-0 hover:bg-bg hover:text-gray-200 group-hover:opacity-100"
+            >
+              <Share2 size={11} />
             </button>
           )}
           <button

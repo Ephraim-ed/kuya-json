@@ -26,6 +26,7 @@ export function Button({
   disabled,
   active,
   title,
+  "aria-label": ariaLabel,
   className = "",
   type = "button",
   ref,
@@ -37,6 +38,7 @@ export function Button({
   disabled?: boolean;
   active?: boolean;
   title?: string;
+  "aria-label"?: string;
   className?: string;
   type?: "button" | "submit";
 }) {
@@ -57,6 +59,7 @@ export function Button({
       onClick={onClick}
       disabled={disabled}
       title={title}
+      aria-label={ariaLabel}
       className={`${base} ${variants[variant]} ${className}`}
     >
       {children}
@@ -126,13 +129,14 @@ export function Banner({
   kind,
   children,
 }: {
-  kind: "ok" | "error" | "info";
+  kind: "ok" | "error" | "info" | "warning";
   children: ReactNode;
 }) {
   const styles = {
     ok: "border-success-border bg-success-bg text-success",
     error: "border-danger-border bg-danger-bg text-danger",
     info: "border-border bg-bg-soft text-gray-300",
+    warning: "border-warning-border bg-warning-bg text-warning",
   };
   return (
     <div

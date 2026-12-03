@@ -25,6 +25,7 @@ interface Props {
   onSetFolderColor: (id: string, color: string) => void;
   onOpenSide: (id: string) => void;
   openSides: Record<string, "left" | "right" | "both">;
+  onShareWorkspace?: (id: string) => void;
   // Tree props
   input: string;
   selectedPath: string | null;
@@ -56,6 +57,7 @@ export default function SidebarPanel({
   onSetFolderColor,
   onOpenSide,
   openSides,
+  onShareWorkspace,
   input,
   selectedPath,
   onSelectPath,
@@ -83,6 +85,7 @@ export default function SidebarPanel({
       onSetFolderColor={onSetFolderColor}
       onOpenSide={onOpenSide}
       openSides={openSides}
+      onShare={onShareWorkspace}
     />
   );
 

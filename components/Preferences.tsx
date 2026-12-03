@@ -11,6 +11,7 @@ import {
   Archive,
   ArchiveRestore,
   FlaskConical,
+  Share2,
 } from "lucide-react";
 import { SAMPLE_JSON } from "@/lib/sample";
 import { Switch } from "./ui";
@@ -27,6 +28,8 @@ interface Props {
   align?: "left" | "right";
   /** Borderless, square trigger (for the zen sidebar). */
   bare?: boolean;
+  /** Open share dialog for the active workspace. */
+  onShare?: () => void;
 }
 
 /** Header gear menu: File actions (save / load) and global UI preferences. */
@@ -35,6 +38,7 @@ export default function Preferences({
   setPref,
   align = "right",
   bare = false,
+  onShare,
 }: Props) {
   const [open, setOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -173,6 +177,18 @@ export default function Preferences({
             <FlaskConical size={14} className="text-gray-400" />
             Load sample
           </button>
+          {onShare && (
+            <button
+              onClick={() => {
+                setOpen(false);
+                onShare();
+              }}
+              className="flex w-full items-center gap-2 rounded px-1.5 py-1.5 text-sm text-gray-300 hover:bg-bg-softer"
+            >
+              <Share2 size={14} className="text-gray-400" />
+              Share workspace…
+            </button>
+          )}
           <button
             onClick={exportBackup}
             className="flex w-full items-center gap-2 rounded px-1.5 py-1.5 text-sm text-gray-300 hover:bg-bg-softer"
