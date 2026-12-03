@@ -1,7 +1,7 @@
 // Minimal service worker — required for PWA installability and basic offline.
 // Network-first for navigations (so updates show immediately), with a cached
 // app-shell fallback when offline.
-const CACHE = "kuya-json-v1";
+const CACHE = "kuya-json-v2";
 const SHELL = "/";
 
 self.addEventListener("install", (event) => {
@@ -26,13 +26,18 @@ self.addEventListener("fetch", (event) => {
   const { request } = event;
   if (request.method !== "GET") return;
 
+  const url = new URL(request.url);
+  if (url.pathname.startsWith("/api/")) return;
+
   // For page navigations: try network, fall back to the cached shell offline.
   if (request.mode === "navigate") {
     event.respondWith(
       fetch(request)
         .then((res) => {
-          const copy = res.clone();
-          caches.open(CACHE).then((c) => c.put(SHELL, copy));
+          if (res.ok && url.pathname === SHELL) {
+            const copy = res.clone();
+            caches.open(CACHE).then((c) => c.put(SHELL, copy));
+          }
           return res;
         })
         .catch(() => caches.match(SHELL).then((r) => r || fetch(request))),
@@ -46,7 +51,7 @@ self.addEventListener("fetch", (event) => {
       (cached) =>
         cached ||
         fetch(request).then((res) => {
-          if (res.ok && new URL(request.url).origin === self.location.origin) {
+          if (res.ok && url.origin === self.location.origin) {
             const copy = res.clone();
             caches.open(CACHE).then((c) => c.put(request, copy));
           }

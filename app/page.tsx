@@ -41,9 +41,13 @@ import { locateAll } from "@/lib/json/locate";
 import { validate } from "@/lib/json/validate";
 import { JSONPath } from "jsonpath-plus";
 import {
+  SHORT_SHARE_ID_RE,
   applySharedWorkspace,
   decodeWorkspaceHash,
+  decryptWorkspacePayload,
+  extractShortShareRef,
   hasShareHash,
+  type DecodeShareResult,
   type ShareableWorkspace,
 } from "@/lib/share";
 import {
@@ -75,6 +79,64 @@ function isTextEntry(target: EventTarget | null) {
       target.tagName === "INPUT" ||
       target.tagName === "TEXTAREA")
   );
+}
+
+/** Resolve either an inline `#w=...` or an E2E-encrypted `#s=<id>.<key>` share hash. */
+async function resolveShareFromHash(hash: string): Promise<DecodeShareResult> {
+  const shortRef = extractShortShareRef(hash);
+  if (shortRef) {
+    if (!shortRef.key) {
+      return {
+        kind: "error",
+        message:
+          "Couldn't open shared link — the decryption key is missing from the URL.",
+      };
+    }
+    if (!SHORT_SHARE_ID_RE.test(shortRef.id)) {
+      return {
+        kind: "error",
+        message: "Couldn't open shared link — invalid link ID.",
+      };
+    }
+    try {
+      const res = await fetch(`/api/share/${encodeURIComponent(shortRef.id)}`, {
+        cache: "no-store",
+      });
+      if (res.status === 404) {
+        return {
+          kind: "error",
+          message: "This shared link has expired or does not exist.",
+        };
+      }
+      if (res.status === 503) {
+        return {
+          kind: "error",
+          message: "Short link storage is not configured on this deployment.",
+        };
+      }
+      if (!res.ok) {
+        return {
+          kind: "error",
+          message: "Couldn't load the shared workspace. Please try again.",
+        };
+      }
+      const body = (await res.json()) as { data?: unknown };
+      if (typeof body?.data !== "string") {
+        return {
+          kind: "error",
+          message: "Couldn't load the shared workspace. Please try again.",
+        };
+      }
+      return await decryptWorkspacePayload(body.data, shortRef.key);
+    } catch {
+      return {
+        kind: "error",
+        message:
+          "Couldn't reach the server to open this short link. Check your connection and try again.",
+      };
+    }
+  }
+  return decodeWorkspaceHash(hash);
 }
 
 /** True when the viewport is at the `lg` breakpoint (1024px) or wider. */
@@ -275,7 +337,7 @@ function Workbench() {
         };
       }
 
-      const decoded = await decodeWorkspaceHash(window.location.hash);
+      const decoded = await resolveShareFromHash(window.location.hash);
       if (cancelled) return;
 
       let shareNotice: { message: string; kind: "ok" | "error" } | null = null;
@@ -329,7 +391,7 @@ function Workbench() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Import a `#w=...` shared workspace if the URL hash changes while already open.
+  // Import a `#w=...` or `#s=...` shared workspace if the URL hash changes while already open.
   useEffect(() => {
     let activeAsync = true;
     let seq = 0;
@@ -337,7 +399,7 @@ function Workbench() {
     async function onHashChange() {
       if (!loaded.current || !hasShareHash(window.location.hash)) return;
       const mySeq = ++seq;
-      const decoded = await decodeWorkspaceHash(window.location.hash);
+      const decoded = await resolveShareFromHash(window.location.hash);
       if (!activeAsync || mySeq !== seq) return;
 
       if (decoded.kind === "none") return;

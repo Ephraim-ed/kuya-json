@@ -42,7 +42,14 @@ npm i -g vercel
 vercel
 ```
 
-No environment variables or backend are required; the app is fully static.
+No environment variables or backend are required for core JSON tools.
+
+### Shareable links
+
+Workspaces can be shared via **Share** in the header or workspace sidebar:
+- **Zero-knowledge short links (`/s/<id>#<key>`)**: encrypted in the browser (`AES-256-GCM`) before storing ciphertext with a 30-day TTL. The decryption key stays in the URL `#fragment` and never reaches the server.
+- **Storage configuration**: works automatically in local dev (temp directory), and uses Upstash Redis / Vercel KV in production when `UPSTASH_REDIS_REST_URL` & `UPSTASH_REDIS_REST_TOKEN` (or `KV_REST_API_URL` & `KV_REST_API_TOKEN`) are configured.
+- **Offline fallback (`#w=...`)**: if offline or unconfigured on serverless hosting, sharing automatically falls back to a self-contained client-side URL hash link.
 
 ## Project layout
 

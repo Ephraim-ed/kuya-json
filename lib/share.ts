@@ -9,11 +9,17 @@
  */
 
 export const SHARE_HASH_PARAM = "w";
+export const SHORT_SHARE_HASH_PARAM = "s";
 export const WARN_URL_LENGTH = 8_000;
 export const MAX_URL_LENGTH = 65_536;
 export const MAX_INPUT_BYTES = 2 * 1024 * 1024;
 export const MAX_DECODED_BYTES = 2 * 1024 * 1024;
 export const MAX_NAME_LENGTH = 120;
+export const SHORT_SHARE_ID_RE = /^[A-Za-z0-9_-]{6,32}$/;
+export const SHORT_SHARE_BLOB_RE = /^1\.[A-Za-z0-9_-]+$/;
+export const MAX_ENCRYPTED_BLOB_CHARS = 700_000;
+export const AES_KEY_BYTES = 32;
+export const AES_IV_BYTES = 12;
 
 export interface ShareableWorkspace {
   name: string;
@@ -48,6 +54,15 @@ export type DecodeShareResult =
   | { kind: "none" }
   | { kind: "ok"; workspace: ShareableWorkspace }
   | { kind: "error"; message: string };
+
+export type EncryptShareResult =
+  | { ok: true; blob: string; key: string; rawBytes: number }
+  | { ok: false; reason: "empty" | "too-large" | "unsupported"; rawBytes: number };
+
+export interface ShortShareRef {
+  id: string;
+  key: string;
+}
 
 export interface ShareWorkspaceItem {
   id: string;
@@ -197,9 +212,55 @@ export function extractShareToken(hash: string): string | null {
   return null;
 }
 
-/** True when the given URL hash contains a shareable workspace payload. */
+/** Build `${origin}/s/${id}#${key}` from any current app URL. */
+export function buildShortShareUrl(baseUrl: string, id: string, key: string): string {
+  let origin = "";
+  try {
+    const u = new URL(baseUrl);
+    if (u.origin !== "null") origin = u.origin;
+  } catch {
+    const noHash = baseUrl.split("#")[0];
+    const noQuery = noHash.split("?")[0];
+    const match = noQuery.match(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/]+/);
+    origin = match ? match[0] : "";
+  }
+  return `${origin}/s/${id}#${key}`;
+}
+
+/** Extract the `s=<id>.<key>` short-link reference from a URL hash. */
+export function extractShortShareRef(hash: string): ShortShareRef | null {
+  if (!hash) return null;
+  const body = hash.startsWith("#") ? hash.slice(1) : hash;
+  if (!body) return null;
+  const prefix = `${SHORT_SHARE_HASH_PARAM}=`;
+  for (const part of body.split("&")) {
+    if (part.startsWith(prefix)) {
+      const val = part.slice(prefix.length);
+      if (!val) return null;
+      const dot = val.indexOf(".");
+      if (dot < 0) return { id: val, key: "" };
+      const id = val.slice(0, dot);
+      if (!id) return null;
+      return { id, key: val.slice(dot + 1) };
+    }
+  }
+  return null;
+}
+
+/** Extract the decryption key from a `/s/[id]#<key>` (or `#k=<key>`) hash fragment. */
+export function extractShortKeyFromHash(hash: string): string {
+  const body = (hash.startsWith("#") ? hash.slice(1) : hash).trim();
+  if (!body) return "";
+  if (body.startsWith("k=")) {
+    const amp = body.indexOf("&");
+    return (amp >= 0 ? body.slice(2, amp) : body.slice(2)).trim();
+  }
+  return body;
+}
+
+/** True when the given URL hash contains a local (`#w=`) or short (`#s=`) workspace link. */
 export function hasShareHash(hash: string): boolean {
-  return extractShareToken(hash) !== null;
+  return extractShareToken(hash) !== null || extractShortShareRef(hash) !== null;
 }
 
 function toArrayBufferBytes(text: string): Uint8Array<ArrayBuffer> {
@@ -305,6 +366,31 @@ export async function encodeWorkspaceShare(
   };
 }
 
+function parseWorkspacePayloadBytes(payloadBytes: Uint8Array): DecodeShareResult {
+  const jsonText = new TextDecoder("utf-8", { fatal: true }).decode(payloadBytes);
+  const parsed: unknown = JSON.parse(jsonText);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return {
+      kind: "error",
+      message: "Couldn't open shared link — invalid workspace payload.",
+    };
+  }
+
+  const record = parsed as Record<string, unknown>;
+  if (typeof record.n !== "string" || typeof record.c !== "string") {
+    return {
+      kind: "error",
+      message: "Couldn't open shared link — missing workspace data.",
+    };
+  }
+
+  const name = record.n.trim().slice(0, MAX_NAME_LENGTH) || "Shared workspace";
+  return {
+    kind: "ok",
+    workspace: { name, content: record.c },
+  };
+}
+
 /** Decode a `#w=...` URL hash into a workspace, returning errors safely without throwing. */
 export async function decodeWorkspaceHash(hash: string): Promise<DecodeShareResult> {
   const token = extractShareToken(hash);
@@ -365,28 +451,7 @@ export async function decodeWorkspaceHash(hash: string): Promise<DecodeShareResu
       payloadBytes = bytes;
     }
 
-    const jsonText = new TextDecoder("utf-8", { fatal: true }).decode(payloadBytes);
-    const parsed: unknown = JSON.parse(jsonText);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return {
-        kind: "error",
-        message: "Couldn't open shared link — invalid workspace payload.",
-      };
-    }
-
-    const record = parsed as Record<string, unknown>;
-    if (typeof record.n !== "string" || typeof record.c !== "string") {
-      return {
-        kind: "error",
-        message: "Couldn't open shared link — missing workspace data.",
-      };
-    }
-
-    const name = record.n.trim().slice(0, MAX_NAME_LENGTH) || "Shared workspace";
-    return {
-      kind: "ok",
-      workspace: { name, content: record.c },
-    };
+    return parseWorkspacePayloadBytes(payloadBytes);
   } catch (err) {
     const msg = err instanceof Error ? err.message : "";
     if (msg.includes("maximum allowed size")) {
@@ -398,6 +463,188 @@ export async function decodeWorkspaceHash(hash: string): Promise<DecodeShareResu
     return {
       kind: "error",
       message: "Couldn't open shared link — it looks incomplete or corrupted.",
+    };
+  }
+}
+
+/**
+ * Compress and AES-256-GCM encrypt a workspace in the browser before upload.
+ * The random 256-bit key is returned separately so it stays in the URL `#fragment`.
+ */
+export async function encryptWorkspacePayload(
+  workspace: ShareableWorkspace,
+): Promise<EncryptShareResult> {
+  if (workspace.content.trim() === "") {
+    return { ok: false, reason: "empty", rawBytes: 0 };
+  }
+  if (typeof crypto === "undefined" || !crypto.subtle) {
+    return { ok: false, reason: "unsupported", rawBytes: 0 };
+  }
+
+  const name = workspace.name.trim().slice(0, MAX_NAME_LENGTH) || "Shared workspace";
+  const payload: ShareWirePayload = { n: name, c: workspace.content };
+  const rawBytes = toArrayBufferBytes(JSON.stringify(payload));
+
+  if (rawBytes.byteLength > MAX_INPUT_BYTES) {
+    return { ok: false, reason: "too-large", rawBytes: rawBytes.byteLength };
+  }
+
+  let flag = 0;
+  let inner: Uint8Array<ArrayBuffer> = rawBytes;
+  if (typeof CompressionStream !== "undefined") {
+    try {
+      const stream = new CompressionStream(
+        "deflate-raw",
+      ) as unknown as TransformStream<Uint8Array<ArrayBuffer>, Uint8Array>;
+      const compressed = await transformBytes(rawBytes, stream, MAX_INPUT_BYTES);
+      if (compressed.byteLength < rawBytes.byteLength) {
+        flag = 1;
+        inner = compressed;
+      }
+    } catch {
+      /* fall back to uncompressed framing */
+    }
+  }
+
+  const framed = new Uint8Array(new ArrayBuffer(1 + inner.byteLength));
+  framed[0] = flag;
+  framed.set(inner, 1);
+
+  const keyBytes = crypto.getRandomValues(new Uint8Array(new ArrayBuffer(AES_KEY_BYTES)));
+  const iv = crypto.getRandomValues(new Uint8Array(new ArrayBuffer(AES_IV_BYTES)));
+  const cryptoKey = await crypto.subtle.importKey(
+    "raw",
+    keyBytes,
+    { name: "AES-GCM" },
+    false,
+    ["encrypt"],
+  );
+  const cipherBuf = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv },
+    cryptoKey,
+    framed,
+  );
+  const cipherBytes = new Uint8Array(cipherBuf);
+  const packed = new Uint8Array(new ArrayBuffer(AES_IV_BYTES + cipherBytes.byteLength));
+  packed.set(iv, 0);
+  packed.set(cipherBytes, AES_IV_BYTES);
+
+  const blob = `1.${toBase64Url(packed)}`;
+  if (blob.length > MAX_ENCRYPTED_BLOB_CHARS) {
+    return { ok: false, reason: "too-large", rawBytes: rawBytes.byteLength };
+  }
+
+  return {
+    ok: true,
+    blob,
+    key: toBase64Url(keyBytes),
+    rawBytes: rawBytes.byteLength,
+  };
+}
+
+/** Decrypt an AES-256-GCM short-link blob (`1.<base64url>`) using a 256-bit fragment key. */
+export async function decryptWorkspacePayload(
+  blob: string,
+  keyB64: string,
+): Promise<DecodeShareResult> {
+  if (typeof crypto === "undefined" || !crypto.subtle) {
+    return {
+      kind: "error",
+      message:
+        "This browser doesn't support decrypting shared links here (HTTPS or localhost is required).",
+    };
+  }
+  if (
+    !SHORT_SHARE_BLOB_RE.test(blob) ||
+    blob.length > MAX_ENCRYPTED_BLOB_CHARS + 64
+  ) {
+    return {
+      kind: "error",
+      message: "Couldn't decrypt shared link — the link may be incomplete or invalid.",
+    };
+  }
+
+  const keyBytes = fromBase64Url(keyB64);
+  if (!keyBytes || keyBytes.byteLength !== AES_KEY_BYTES) {
+    return {
+      kind: "error",
+      message: "Couldn't decrypt shared link — the decryption key is missing or invalid.",
+    };
+  }
+
+  const packed = fromBase64Url(blob.slice(2));
+  if (!packed || packed.byteLength < AES_IV_BYTES + 1 + 16) {
+    return {
+      kind: "error",
+      message: "Couldn't decrypt shared link — the link may be incomplete or invalid.",
+    };
+  }
+
+  const iv = packed.slice(0, AES_IV_BYTES);
+  const ciphertext = packed.slice(AES_IV_BYTES);
+
+  try {
+    const cryptoKey = await crypto.subtle.importKey(
+      "raw",
+      keyBytes,
+      { name: "AES-GCM" },
+      false,
+      ["decrypt"],
+    );
+    const plainBuf = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv },
+      cryptoKey,
+      ciphertext,
+    );
+    const framed = new Uint8Array(plainBuf);
+    if (framed.byteLength < 1) {
+      return {
+        kind: "error",
+        message: "Couldn't decrypt shared link — the link may be incomplete or invalid.",
+      };
+    }
+
+    const flag = framed[0];
+    const inner = framed.slice(1);
+    let payloadBytes: Uint8Array;
+    if (flag === 1) {
+      if (typeof DecompressionStream === "undefined") {
+        return {
+          kind: "error",
+          message: "This browser doesn't support opening compressed shared links.",
+        };
+      }
+      const stream = new DecompressionStream(
+        "deflate-raw",
+      ) as unknown as TransformStream<Uint8Array<ArrayBuffer>, Uint8Array>;
+      payloadBytes = await transformBytes(inner, stream, MAX_DECODED_BYTES);
+    } else if (flag === 0) {
+      if (inner.byteLength > MAX_DECODED_BYTES) {
+        return {
+          kind: "error",
+          message: "Shared workspace exceeds the maximum supported size.",
+        };
+      }
+      payloadBytes = inner;
+    } else {
+      return {
+        kind: "error",
+        message: "Couldn't open shared link — unsupported encrypted payload.",
+      };
+    }
+
+    return parseWorkspacePayloadBytes(payloadBytes);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "";
+    if (msg.includes("maximum allowed size")) {
+      return {
+        kind: "error",
+        message: "Shared workspace exceeds the maximum supported size.",
+      };
+    }
+    return {
+      kind: "error",
+      message: "Couldn't decrypt shared link — the link may be incomplete or invalid.",
     };
   }
 }
